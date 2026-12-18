@@ -6,6 +6,7 @@
     "dev": "vite",
     "build": "tsc --project tsconfig.json && vite build",
     "preview": "vite preview",
+    "test": "node --test tests/*.test.mjs",
     "lint": "eslint src --ext .ts,.tsx",
     "typecheck": "tsc --noEmit",
     "clean": "rm -rf dist"

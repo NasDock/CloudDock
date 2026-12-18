@@ -11,7 +11,6 @@ import {
   type RegisterInput,
 } from '@/api/auth';
 import { clearTokens, isAuthenticated } from '@/api/client';
-import { clientApi } from '@/api/client';
 import { nasClientApi } from '@/api/nasClient';
 import { getWsUrl } from '@/utils/runtimeConfig';
 
@@ -23,12 +22,7 @@ export const useAuth = () => {
 
   const setupNasClient = async () => {
     try {
-      const defaultClient = await clientApi.getDefault();
-      await nasClientApi.configure({
-        serverUrl: serverWsUrl,
-        clientKey: defaultClient.clientKey,
-        deviceName: defaultClient.name,
-      });
+      await nasClientApi.configure({ serverUrl: serverWsUrl });
       await nasClientApi.connect();
     } catch {
       // Non-blocking: local NAS client may be offline
