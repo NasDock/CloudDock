@@ -8,7 +8,7 @@ import type {
   WebRTCFileMeta,
   TurnServerConfig,
 } from '@cloud-dock/shared';
-import { buildIceServers } from '@cloud-dock/shared';
+import { buildIceServers, normalizeIceCandidate as normalizeIceCandidatePayload } from '@cloud-dock/shared';
 import { SignalClient } from './signal-client.js';
 import wrtc from '@roamhq/wrtc';
 const { RTCPeerConnection, RTCSessionDescription, RTCIceCandidate } = wrtc as any;
@@ -25,20 +25,24 @@ interface PeerState {
   pc: any;
   dataChannel: any | null;
   ready: boolean;
+  remoteDescSet: boolean;
+  pendingIceCandidates: WebRTCIcePayload[];
 }
 
 export class WebRTCManager {
   private signalClient: SignalClient;
   private peers = new Map<string, PeerState>();
+  private pendingIceByPeer = new Map<string, WebRTCIcePayload[]>();
   private deviceId: string;
   private options: WebRTCManagerOptions;
   private readonly chunkSize = 32 * 1024;
-  private connectTimer?: ReturnType<typeof setTimeout>;
-  private readonly connectTimeoutMs = 15000;
 
   // VPN packet callbacks (legacy TUN mode — deprecated)
   onIPPacketReceived?: (packet: Buffer) => void;
   onVPNControlReceived?: (msg: any) => void;
+
+  // Called when the DataChannel / PeerConnection for a peer is gone.
+  onPeerDisconnected?: (peerId: string) => void;
 
   // Proxy stream callbacks (new mode: TCP over WebRTC)
   onProxyConnectReceived?: (peerId: string, msg: { streamId: string; host: string; port: number }) => void;
@@ -56,7 +60,6 @@ export class WebRTCManager {
   async start(): Promise<void> {
     this.signalClient.connect();
     logger.info('WebRTC manager started (NAS)', { mode: 'lazy' });
-    this.startConnectTimer();
   }
 
   isReady(): boolean {
@@ -116,6 +119,18 @@ export class WebRTCManager {
       return true;
     } catch (err) {
       logger.warn('WebRTC proxy connect send failed', { peerId, streamId, err });
+      return false;
+    }
+  }
+
+  async sendProxyConnected(peerId: string, streamId: string): Promise<boolean> {
+    const peer = this.peers.get(peerId);
+    if (!peer?.ready || !peer.dataChannel) return false;
+    try {
+      peer.dataChannel.send(JSON.stringify({ type: 'proxy_connected', streamId }));
+      return true;
+    } catch (err) {
+      logger.warn('WebRTC proxy connected send failed', { peerId, streamId, err });
       return false;
     }
   }
@@ -209,9 +224,25 @@ export class WebRTCManager {
       }
       case 'offer': {
         const payload = msg.data as WebRTCOfferPayload;
+        // Mobile is the only caller. A new offer means a new negotiation
+        // session (e.g. after the mobile reconnected), so discard any stale
+        // peer connection instead of reusing a half-dead DataChannel.
+        // Preserve ICE candidates that arrived right before this offer: they
+        // belong to the new session and must not be dropped by the cleanup.
+        const earlyIce = this.pendingIceByPeer.get(peerId);
+        if (this.peers.has(peerId)) {
+          this.closePeerConnection(peerId);
+        }
+        if (earlyIce && earlyIce.length > 0) {
+          this.pendingIceByPeer.set(peerId, earlyIce);
+        }
         const peer = await this.ensurePeerConnection(peerId);
         if (!peer) return;
+        // A renegotiation offer on an existing peer: reset remote description
+        // state so ICE candidates sent for the new offer are flushed correctly.
         await peer.pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: payload.sdp }));
+        peer.remoteDescSet = true;
+        await this.flushPendingIceCandidates(peer, peerId);
         const answer = await peer.pc.createAnswer();
         await peer.pc.setLocalDescription(answer);
         this.signalClient.send({
@@ -228,13 +259,30 @@ export class WebRTCManager {
         const peer = this.peers.get(peerId);
         if (!peer) return;
         await peer.pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: payload.sdp }));
+        peer.remoteDescSet = true;
+        await this.flushPendingIceCandidates(peer, peerId);
         logger.info('Received WebRTC answer', { deviceId: msg.deviceId, peerId });
         break;
       }
       case 'ice': {
         const payload = msg.data as WebRTCIcePayload;
         const peer = this.peers.get(peerId);
-        if (!peer) return;
+        if (!peer) {
+          // ICE arrived before the offer created the peer state. Keep it in a
+          // small per-peer queue keyed by peerId and replay once the peer exists.
+          const normalized = this.normalizeIceCandidate(payload);
+          if (!normalized) return;
+          const queued = this.pendingIceByPeer.get(peerId) || [];
+          queued.push(normalized);
+          this.pendingIceByPeer.set(peerId, queued);
+          return;
+        }
+        if (!peer.remoteDescSet) {
+          const normalized = this.normalizeIceCandidate(payload);
+          if (!normalized) return;
+          peer.pendingIceCandidates.push(normalized);
+          return;
+        }
         await this.addIceCandidate(peer, payload, peerId);
         break;
       }
@@ -270,29 +318,21 @@ export class WebRTCManager {
   }
 
   private normalizeIceCandidate(payload: WebRTCIcePayload | undefined): WebRTCIcePayload | undefined {
-    if (!payload?.candidate || typeof payload.candidate !== 'string') return undefined;
+    return normalizeIceCandidatePayload(payload);
+  }
 
-    const candidate: WebRTCIcePayload = {
-      candidate: payload.candidate,
-    };
-
-    if (typeof payload.sdpMid === 'string' && payload.sdpMid.length > 0) {
-      candidate.sdpMid = payload.sdpMid;
+  private async flushPendingIceCandidates(peer: PeerState, peerId: string): Promise<void> {
+    const fromPeer = this.pendingIceByPeer.get(peerId);
+    if (fromPeer && fromPeer.length > 0) {
+      this.pendingIceByPeer.delete(peerId);
+      peer.pendingIceCandidates.unshift(...fromPeer);
     }
-
-    const rawMLineIndex = payload.sdpMLineIndex;
-    if (rawMLineIndex !== undefined && rawMLineIndex !== null) {
-      const mLineIndex = Number(rawMLineIndex);
-      if (Number.isInteger(mLineIndex) && mLineIndex >= 0 && mLineIndex <= 2147483647) {
-        candidate.sdpMLineIndex = mLineIndex;
-      }
+    if (!peer.remoteDescSet || peer.pendingIceCandidates.length === 0) return;
+    const pending = peer.pendingIceCandidates;
+    peer.pendingIceCandidates = [];
+    for (const payload of pending) {
+      await this.addIceCandidate(peer, payload, peerId);
     }
-
-    if (candidate.sdpMid === undefined && candidate.sdpMLineIndex === undefined) {
-      candidate.sdpMLineIndex = 0;
-    }
-
-    return candidate;
   }
 
   private async ensurePeerConnection(peerId: string): Promise<PeerState | undefined> {
@@ -302,7 +342,13 @@ export class WebRTCManager {
     const iceServers = buildIceServers(this.options.turnServers);
     const pc = new RTCPeerConnection({ iceServers });
 
-    const peer: PeerState = { pc, dataChannel: null, ready: false };
+    const peer: PeerState = {
+      pc,
+      dataChannel: null,
+      ready: false,
+      remoteDescSet: false,
+      pendingIceCandidates: [],
+    };
     this.peers.set(peerId, peer);
 
     pc.onicecandidate = (event: any) => {
@@ -321,24 +367,28 @@ export class WebRTCManager {
     };
 
     pc.onconnectionstatechange = () => {
+      // Stale events from a replaced PeerConnection must not touch the new peer.
+      if (this.peers.get(peerId) !== peer) return;
       const state = pc.connectionState;
       if (state === 'connected') {
         peer.ready = true;
-        this.clearConnectTimer();
         logger.info('WebRTC connected (NAS)', { peerId });
       } else if (state === 'failed' || state === 'disconnected' || state === 'closed') {
         peer.ready = false;
         if (state === 'failed' || state === 'closed') {
           this.peers.delete(peerId);
+          this.pendingIceByPeer.delete(peerId);
+          this.onPeerDisconnected?.(peerId);
         }
       }
     };
 
     pc.ondatachannel = (event: any) => {
+      if (this.peers.get(peerId) !== peer) return;
       peer.dataChannel = event.channel;
       peer.dataChannel.onopen = () => {
+        if (this.peers.get(peerId) !== peer) return;
         peer.ready = true;
-        this.clearConnectTimer();
         logger.info('WebRTC data channel open (NAS)', { peerId });
 
         // Notify mobile of the local subnet so it can route LAN traffic
@@ -357,7 +407,10 @@ export class WebRTCManager {
         }
       };
       peer.dataChannel.onclose = () => {
+        if (this.peers.get(peerId) !== peer) return;
         peer.ready = false;
+        this.pendingIceByPeer.delete(peerId);
+        this.onPeerDisconnected?.(peerId);
       };
       peer.dataChannel.onmessage = (evt: any) => {
         // Binary frame: proxy data (avoids base64 overhead)
@@ -443,27 +496,15 @@ export class WebRTCManager {
       }
       this.peers.clear();
     }
+    if (!peerId) {
+      this.pendingIceByPeer.clear();
+    } else {
+      this.pendingIceByPeer.delete(peerId);
+    }
   }
 
   close(): void {
     this.closePeerConnection();
     this.signalClient.close();
-  }
-
-  private startConnectTimer(): void {
-    if (this.connectTimer) return;
-    this.connectTimer = setTimeout(() => {
-      if (!this.isReady()) {
-        logger.warn('WebRTC connection timeout, fallback to tunnel');
-        this.closePeerConnection();
-      }
-    }, this.connectTimeoutMs);
-  }
-
-  private clearConnectTimer(): void {
-    if (this.connectTimer) {
-      clearTimeout(this.connectTimer);
-      this.connectTimer = undefined;
-    }
   }
 }

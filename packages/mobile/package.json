@@ -10,7 +10,8 @@
     "build:ios": "eas build -p ios --profile preview",
     "lint": "eslint src --ext .ts,.tsx",
     "typecheck": "tsc --noEmit",
-    "clean": "rm -rf .expo dist"
+    "clean": "rm -rf .expo dist",
+    "test": "node --experimental-transform-types --test tests/*.test.ts"
   },
   "dependencies": {
     "@babel/runtime": "^7.24.0",

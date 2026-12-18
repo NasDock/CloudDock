@@ -1,6 +1,6 @@
 // WebRTC data channel payloads for large data transfer
 
-export type WebRTCDataType = 'file_chunk' | 'file_complete' | 'file_error' | 'ip_packet' | 'vpn_control' | 'proxy_connect' | 'proxy_data' | 'proxy_close' | 'proxy_error';
+export type WebRTCDataType = 'file_chunk' | 'file_complete' | 'file_error' | 'ip_packet' | 'vpn_control' | 'proxy_connect' | 'proxy_connected' | 'proxy_data' | 'proxy_close' | 'proxy_error';
 
 export interface WebRTCFileMeta {
   transferId: string;
@@ -54,6 +54,13 @@ export interface WebRTCProxyConnect {
   port: number;
 }
 
+// Sent by the NAS after its local TCP connection to (host, port) succeeded.
+// The mobile side must not complete the local TCP handshake before receiving it.
+export interface WebRTCProxyConnected {
+  type: 'proxy_connected';
+  streamId: string;
+}
+
 export interface WebRTCProxyData {
   type: 'proxy_data';
   streamId: string;
@@ -87,6 +94,7 @@ export type WebRTCDataMessage =
   | WebRTCIPPacket
   | WebRTCVPNControl
   | WebRTCProxyConnect
+  | WebRTCProxyConnected
   | WebRTCProxyData
   | WebRTCProxyClose
   | WebRTCProxyError;

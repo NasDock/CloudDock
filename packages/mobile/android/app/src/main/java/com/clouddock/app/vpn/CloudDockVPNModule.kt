@@ -186,6 +186,36 @@ class CloudDockVPNModule(private val reactContext: ReactApplicationContext) :
         }
     }
 
+    /**
+     * Proxy mode: the NAS confirmed the target TCP connection. Complete the
+     * local handshake only now (SYN+ACK with proper sequence numbers).
+     */
+    @ReactMethod
+    fun confirmProxyStream(streamId: String, promise: Promise) {
+        try {
+            CloudDockVpnService.instance?.confirmProxyStream(streamId)
+            val result = Arguments.createMap().apply { putBoolean("success", true) }
+            promise.resolve(result)
+        } catch (e: Exception) {
+            promise.reject("CONFIRM_FAILED", e.message, e)
+        }
+    }
+
+    /**
+     * Proxy mode: the NAS failed to connect to the target. Reject the local
+     * stream with RST so the app does not wait for a dead connection.
+     */
+    @ReactMethod
+    fun resetProxyStream(streamId: String, promise: Promise) {
+        try {
+            CloudDockVpnService.instance?.resetProxyStream(streamId)
+            val result = Arguments.createMap().apply { putBoolean("success", true) }
+            promise.resolve(result)
+        } catch (e: Exception) {
+            promise.reject("RESET_FAILED", e.message, e)
+        }
+    }
+
     @ReactMethod
     fun addRoutes(routes: ReadableArray, promise: Promise) {
         val routeList = routes.toArrayList()?.map { it.toString() } as? ArrayList<String>

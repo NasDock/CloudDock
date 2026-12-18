@@ -79,6 +79,12 @@ export function setProxyConnectHandler(handler: (msg: { streamId: string; host: 
   }
 }
 
+export function setProxyConnectedHandler(handler: (msg: { streamId: string }) => void): void {
+  if (manager) {
+    manager.onProxyConnectedReceived = handler;
+  }
+}
+
 export function setProxyDataHandler(handler: (msg: { streamId: string; data: ArrayBuffer }) => void): void {
   if (manager) {
     manager.onProxyDataReceived = handler;

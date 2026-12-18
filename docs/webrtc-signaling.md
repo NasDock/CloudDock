@@ -88,3 +88,83 @@ Messages are JSON text frames for portability.
   }
 }
 ```
+
+## Readiness & Renegotiation (v1.0.70+)
+
+`signal_ready` includes the NAS signal-socket state so the mobile caller never
+sends an offer into the void:
+
+```json
+{
+  "type": "signal_ready",
+  "data": {
+    "deviceId": "<clientId>",
+    "role": "mobile",
+    "nasOnline": true,
+    "turnServers": []
+  }
+}
+```
+
+- Mobile is always the caller. It creates the offer only when `nasOnline` is `true`.
+- If the mobile connects first, the server sends `nasOnline: false`; when the NAS
+  later connects, the server re-sends `signal_ready` to the mobile with `nasOnline: true`.
+- When the NAS signal socket closes, the mobile receives `signal_ready` with `nasOnline: false`.
+- Both sides queue ICE candidates that arrive before the offer/answer is applied
+  and flush them once the remote description is set.
+- The mobile side reconnects the signal WebSocket and retries a failed/timed-out
+  PeerConnection with exponential backoff (2s..15s).
+- A fresh `offer` replaces any previous NAS PeerConnection for that peer.
+
+## Proxy Stream Protocol (TCP over DataChannel)
+
+Control messages are JSON text frames; data frames are binary.
+
+### proxy_connect (mobile -> NAS)
+
+```json
+{ "type": "proxy_connect", "streamId": "stream_xxx", "host": "100.64.0.1", "port": 3000 }
+```
+
+`host === "100.64.0.1"` (NAS virtual IP) is resolved to `127.0.0.1` on the NAS.
+All other hosts (LAN IPs, hostnames) are used unchanged.
+
+### proxy_connected (NAS -> mobile)
+
+```json
+{ "type": "proxy_connected", "streamId": "stream_xxx" }
+```
+
+Sent only after the NAS's local TCP connect to `host:port` succeeds. The Android
+VpnService does NOT send SYN+ACK to the local app until this arrives, so a
+connection is never reported as established while the target is unreachable.
+
+### proxy_error (NAS -> mobile)
+
+```json
+{ "type": "proxy_error", "streamId": "stream_xxx", "message": "ECONNREFUSED ..." }
+```
+
+Sent when the target connection fails or times out (10s default). The Android
+side answers with RST (or FIN if the stream was already connected).
+
+### proxy_data (binary, both directions)
+
+```text
+byte  0      : 0x01 (frame type: proxy_data)
+bytes 1..2   : streamId length (big-endian uint16)
+bytes 3..    : streamId (UTF-8)
+rest         : TCP payload bytes
+```
+
+On the NAS, data arriving before the local TCP connect completes is buffered
+(up to 1 MiB) and flushed after `proxy_connected`. On the mobile, inbound bytes
+are segmented to fit the TUN MTU before IP/TCP framing.
+
+### proxy_close
+
+```json
+{ "type": "proxy_close", "streamId": "stream_xxx" }
+```
+
+Sent when either side closes the stream; the peer closes its local TCP socket.

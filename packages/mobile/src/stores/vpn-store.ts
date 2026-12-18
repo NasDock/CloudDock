@@ -16,6 +16,7 @@ import {
     sendProxyData,
     setConnectionStateHandler,
     setProxyCloseHandler,
+    setProxyConnectedHandler,
     setProxyDataHandler,
     setProxyErrorHandler,
     setVPNControlHandler,
@@ -72,13 +73,18 @@ export const useVPNStore = create<VPNState>((set, get) => ({
           '10.0.0.0/8',      // Common corporate LAN
           '172.16.0.0/12',   // Docker / other private
         ],
-        dnsServers: ['8.8.8.8', '1.1.1.1'],
+        // No dnsServers: the TCP-only user-space stack must not capture DNS.
       });
 
       // WebRTC proxy → NAS ProxyServer
       const proxyClient = new ProxyClient({
         onProxyConnect: (streamId, host, port) => {
-          sendProxyConnect(streamId, host, port);
+          sendProxyConnect(streamId, host, port).then((sent) => {
+            if (!sent) {
+              console.warn('[vpn] sendProxyConnect failed, resetting stream', streamId);
+              proxyClient.handleRemoteError(streamId);
+            }
+          });
         },
         onProxyData: (streamId, data) => {
           sendProxyData(streamId, data);
@@ -109,6 +115,11 @@ export const useVPNStore = create<VPNState>((set, get) => ({
 
       // Wire remote (NAS) proxy events to ProxyClient; bytes returned by the
       // remote are forwarded to the native VpnService for TUN injection.
+      setProxyConnectedHandler((msg) => {
+        // NAS target TCP connection succeeded: the native side now completes
+        // the local handshake (SYN+ACK).
+        proxyClient.handleRemoteConnect(msg.streamId);
+      });
       setProxyDataHandler((msg) => {
         const state = get();
         set({
@@ -125,14 +136,19 @@ export const useVPNStore = create<VPNState>((set, get) => ({
       });
       setProxyErrorHandler((msg) => {
         console.warn('[vpn] Proxy error from NAS', msg.streamId, msg.message);
-        proxyClient.handleRemoteClose(msg.streamId);
+        // NAS could not connect to the target: reset the local stream with RST.
+        proxyClient.handleRemoteError(msg.streamId);
       });
 
       // Monitor P2P connection state
       setConnectionStateHandler((state) => {
         const current = get();
         if (state === 'connected') {
-          if (current.status === 'connected' && current.error?.includes('P2P')) {
+          // The WebRTC layer retries on its own; when it recovers, restore the
+          // VPN state instead of leaving the UI stuck on "failed".
+          if (current.status === 'failed') {
+            set({ status: 'connected', error: null });
+          } else if (current.error?.includes('P2P')) {
             set({ error: null });
           }
         } else if (state === 'failed' || state === 'disconnected' || state === 'closed') {
@@ -159,6 +175,26 @@ export const useVPNStore = create<VPNState>((set, get) => ({
         }
       });
 
+      // Listen for VPN status changes (registered BEFORE waiting on WebRTC so
+      // a stop/rebuild during startup is not missed).
+      const unsubscribeStatus = addVPNStatusListener((vpnStatus) => {
+        if (vpnStatus === 'disconnected') {
+          unsubscribeConnect();
+          unsubscribeData();
+          unsubscribeClose();
+          unsubscribeStatus();
+          proxyClient.closeAll();
+          set({ status: 'idle' });
+        }
+      });
+
+      const cleanup = () => {
+        unsubscribeConnect();
+        unsubscribeData();
+        unsubscribeClose();
+        unsubscribeStatus();
+      };
+
       // Wait for WebRTC to be ready before marking as connected
       const waitForWebRTC = async (): Promise<boolean> => {
         for (let i = 0; i < 150; i++) {
@@ -170,22 +206,14 @@ export const useVPNStore = create<VPNState>((set, get) => ({
 
       const webRTCReady = await waitForWebRTC();
       if (!webRTCReady) {
+        // Do not leave the TUN running with nobody forwarding its streams.
+        cleanup();
+        proxyClient.closeAll();
+        await stopVPN().catch(() => {});
         throw new Error('P2P 连接超时，无法建立组网');
       }
 
       set({ status: 'connected' });
-
-      // Listen for VPN status changes
-      const unsubscribeStatus = addVPNStatusListener((vpnStatus) => {
-        if (vpnStatus === 'disconnected') {
-          unsubscribeConnect();
-          unsubscribeData();
-          unsubscribeClose();
-          unsubscribeStatus();
-          proxyClient.closeAll();
-          set({ status: 'idle' });
-        }
-      });
     } catch (err: any) {
       set({ status: 'failed', error: err?.message || 'VPN start failed' });
     }

@@ -152,11 +152,14 @@ export class SignalServer {
         this.fastify.log.info({ deviceId, role, turnCount: turnServers.length }, 'Generated temporary TURN credentials');
       }
 
-      ws.send(JSON.stringify({
-        type: 'signal_ready',
-        id: `sig_${Date.now()}`,
-        data: { deviceId, role, turnServers },
-      }));
+      this.sendSignalReady(ws, conn, role, turnServers);
+
+      // A mobile caller must not send an offer until the NAS signal socket is
+      // present. If the NAS joins after the mobile, explicitly notify the
+      // caller; otherwise the initial offer is dropped and never retried.
+      if (role === 'nas') {
+        this.notifyMobileOfNasAvailability(conn);
+      }
 
       ws.on('message', (data: Buffer) => {
         try {
@@ -177,9 +180,19 @@ export class SignalServer {
 
         const existing = connections.get(deviceId);
         if (!existing) return;
-        if (role === 'nas' && existing.nas === ws) existing.nas = undefined;
+        let nasPresenceChanged = false;
+        if (role === 'nas' && existing.nas === ws) {
+          existing.nas = undefined;
+          nasPresenceChanged = true;
+        }
         if (role === 'mobile' && existing.mobile === ws) existing.mobile = undefined;
         if (role === 'desktop' && existing.desktop === ws) existing.desktop = undefined;
+        // Only notify the mobile when the NAS socket actually went away. A
+        // stale close event from a replaced NAS socket must not trigger a
+        // needless mobile renegotiation.
+        if (nasPresenceChanged && existing.mobile) {
+          this.notifyMobileOfNasAvailability(existing);
+        }
         if (!existing.nas && !existing.mobile && !existing.desktop) {
           connections.delete(deviceId);
         }
@@ -188,6 +201,31 @@ export class SignalServer {
       this.fastify.log.error({ err }, 'Signal auth error');
       ws.close(4001, 'Auth error');
     }
+  }
+
+  private sendSignalReady(
+    ws: WebSocket,
+    conn: SignalConnection,
+    role: Role,
+    turnServers: TurnServerConfig[],
+  ): void {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({
+      type: 'signal_ready',
+      id: `sig_${Date.now()}`,
+      deviceId: conn.deviceId,
+      data: {
+        deviceId: conn.deviceId,
+        role,
+        nasOnline: conn.nas?.readyState === WebSocket.OPEN,
+        turnServers,
+      },
+    }));
+  }
+
+  private notifyMobileOfNasAvailability(conn: SignalConnection): void {
+    if (!conn.mobile || conn.mobile.readyState !== WebSocket.OPEN) return;
+    this.sendSignalReady(conn.mobile, conn, 'mobile', buildTurnServersFromEnv());
   }
 
   private forwardMessage(deviceId: string, from: Role, message: any): void {

@@ -15,7 +15,8 @@
     "db:push": "prisma db push",
     "lint": "eslint src --ext .ts",
     "typecheck": "tsc --noEmit",
-    "clean": "rm -rf dist"
+    "clean": "rm -rf dist",
+    "test": "tsx --test --test-force-exit tests/*.test.ts"
   },
   "dependencies": {
     "@fastify/cors": "^9.0.0",

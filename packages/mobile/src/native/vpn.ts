@@ -49,7 +49,8 @@ export async function startVPN(config: VPNConfig): Promise<{ success: boolean }>
   return CloudDockVPNBridge.startVPN({
     subnetMask: '255.255.255.0',
     mtu: 1280,
-    dnsServers: ['8.8.8.8', '1.1.1.1'],
+    // Do not set dnsServers by default: the user-space stack only handles
+    // TCP, so routing DNS (UDP/53) into the tunnel would break resolution.
     routes: ['100.64.0.0/24'],
     ...config,
   });
@@ -75,6 +76,28 @@ export async function sendProxyPacket(streamId: string, dataBase64: string): Pro
 /** Proxy mode: close a local TCP stream (send FIN). */
 export async function closeProxyStream(streamId: string): Promise<{ success: boolean }> {
   return CloudDockVPNBridge.closeProxyStream(streamId);
+}
+
+/**
+ * Proxy mode: the NAS confirmed the target TCP connection. Completes the
+ * local handshake (SYN+ACK).
+ */
+export async function confirmProxyStream(streamId: string): Promise<{ success: boolean }> {
+  if (!CloudDockVPNBridge.confirmProxyStream) {
+    return { success: false };
+  }
+  return CloudDockVPNBridge.confirmProxyStream(streamId);
+}
+
+/**
+ * Proxy mode: the NAS failed to connect to the target. Rejects the local
+ * stream with RST.
+ */
+export async function resetProxyStream(streamId: string): Promise<{ success: boolean }> {
+  if (!CloudDockVPNBridge.resetProxyStream) {
+    return { success: false };
+  }
+  return CloudDockVPNBridge.resetProxyStream(streamId);
 }
 
 /**

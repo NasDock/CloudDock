@@ -1,16 +1,40 @@
+import { fromByteArray, toByteArray } from 'base64-js';
+
+export interface ProxyClientBridge {
+  sendProxyPacket: (streamId: string, dataBase64: string) => Promise<{ success: boolean }>;
+  closeProxyStream: (streamId: string) => Promise<{ success: boolean }>;
+  confirmProxyStream: (streamId: string) => Promise<{ success: boolean }>;
+  resetProxyStream: (streamId: string) => Promise<{ success: boolean }>;
+}
+
 export interface ProxyClientConfig {
   onProxyConnect: (streamId: string, host: string, port: number) => void;
   onProxyData: (streamId: string, data: ArrayBuffer) => void;
   onProxyClose: (streamId: string) => void;
+  /** Optional native bridge override (used by tests). */
+  bridge?: ProxyClientBridge;
 }
 
 interface ProxyStream {
   streamId: string;
   host: string;
   port: number;
+  connected: boolean;
 }
 
 type ProxyClientListener = (streamId: string, data?: ArrayBuffer) => void;
+
+async function loadNativeBridge(): Promise<ProxyClientBridge> {
+  // Imported lazily to avoid a circular dependency (and to keep unit tests
+  // independent from react-native modules).
+  const vpn = await import('../native/vpn');
+  return {
+    sendProxyPacket: vpn.sendProxyPacket,
+    closeProxyStream: vpn.closeProxyStream,
+    confirmProxyStream: vpn.confirmProxyStream,
+    resetProxyStream: vpn.resetProxyStream,
+  };
+}
 
 /**
  * ProxyClient for Mobile.
@@ -25,13 +49,28 @@ type ProxyClientListener = (streamId: string, data?: ArrayBuffer) => void;
  *   - "local (app) → remote (NAS)": native emits a proxy data event →
  *     onProxyData to WebRTC → forwarded to the NAS.
  *
+ * Handshake gating: the native stack does NOT send SYN+ACK until the NAS
+ * confirms the remote TCP connection with `proxy_connected`. `handleRemoteConnect`
+ * releases that confirmation; `handleRemoteError` resets the local stream with
+ * RST so the app fails fast instead of hanging.
+ *
  * Note: Avoids Node's `events` module so Metro doesn't need polyfills.
  */
 export class ProxyClient {
   private streams = new Map<string, ProxyStream>();
   private listeners = new Map<string, Set<ProxyClientListener>>();
+  private bridgePromise: Promise<ProxyClientBridge> | null = null;
 
   constructor(private config: ProxyClientConfig) {}
+
+  private getBridge(): Promise<ProxyClientBridge> {
+    if (!this.bridgePromise) {
+      this.bridgePromise = this.config.bridge
+        ? Promise.resolve(this.config.bridge)
+        : loadNativeBridge();
+    }
+    return this.bridgePromise;
+  }
 
   /**
    * Called by the native VpnService when a new TCP connection is initiated
@@ -43,7 +82,7 @@ export class ProxyClient {
       console.warn('[proxy-client] stream already exists', streamId);
       return;
     }
-    this.streams.set(streamId, { streamId, host, port });
+    this.streams.set(streamId, { streamId, host, port, connected: false });
     this.config.onProxyConnect(streamId, host, port);
   }
 
@@ -56,12 +95,11 @@ export class ProxyClient {
       console.warn('[proxy-client] stream not found for native data', streamId);
       return;
     }
-    const binary = atob(dataBase64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    this.config.onProxyData(streamId, bytes.buffer);
+    const bytes = toByteArray(dataBase64);
+    this.config.onProxyData(
+      streamId,
+      bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+    );
   }
 
   /**
@@ -69,8 +107,30 @@ export class ProxyClient {
    * stream (FIN/RST). The remote stream should be torn down.
    */
   handleNativeClose(streamId: string): void {
-    this.streams.delete(streamId);
+    if (!this.streams.delete(streamId)) return;
     this.config.onProxyClose(streamId);
+  }
+
+  /**
+   * Handle the NAS confirming that its local TCP connection to (host, port)
+   * succeeded. Only now may the native stack complete the local handshake.
+   */
+  handleRemoteConnect(streamId: string): void {
+    const stream = this.streams.get(streamId);
+    if (!stream) {
+      console.warn('[proxy-client] stream not found for remote connect', streamId);
+      return;
+    }
+    if (stream.connected) return;
+    stream.connected = true;
+
+    this.getBridge().then((bridge) => {
+      bridge.confirmProxyStream(streamId).catch((err) => {
+        console.warn('[proxy-client] confirmProxyStream failed', err);
+      });
+    });
+
+    this.emit('connect', streamId);
   }
 
   /**
@@ -79,19 +139,19 @@ export class ProxyClient {
    * segment and writes it to the TUN.
    */
   handleRemoteData(streamId: string, data: ArrayBuffer): void {
-    if (!this.streams.has(streamId)) {
+    const stream = this.streams.get(streamId);
+    if (!stream) {
       console.warn('[proxy-client] stream not found for remote data', streamId);
       return;
     }
-    const bytes = new Uint8Array(data);
-    let binary = '';
-    for (let i = 0; i < bytes.length; i++) {
-      binary += String.fromCharCode(bytes[i] ?? 0);
+    if (!stream.connected) {
+      // NAS must send proxy_connected before proxy_data; guard anyway.
+      console.warn('[proxy-client] remote data before confirm', streamId);
+      return;
     }
-    const base64 = btoa(binary);
-    // Imported lazily to avoid a circular dependency in tests.
-    import('../native/vpn').then(({ sendProxyPacket }) => {
-      sendProxyPacket(streamId, base64).catch((err) => {
+    const base64 = fromByteArray(new Uint8Array(data));
+    this.getBridge().then((bridge) => {
+      bridge.sendProxyPacket(streamId, base64).catch((err) => {
         console.warn('[proxy-client] sendProxyPacket failed', err);
       });
     });
@@ -103,11 +163,32 @@ export class ProxyClient {
    * (FIN) so the app sees EOF.
    */
   handleRemoteClose(streamId: string): void {
-    this.streams.delete(streamId);
-    import('../native/vpn').then(({ closeProxyStream }) => {
-      closeProxyStream(streamId).catch(() => {});
+    if (!this.streams.delete(streamId)) return;
+    this.getBridge().then((bridge) => {
+      bridge.closeProxyStream(streamId).catch(() => {});
     });
     this.emit('close', streamId);
+  }
+
+  /**
+   * Handle the NAS failing to connect to the target. Abort the local stream
+   * with RST so the local app gets connection refused instead of hanging.
+   */
+  handleRemoteError(streamId: string): void {
+    const stream = this.streams.get(streamId);
+    if (!stream) return;
+    this.streams.delete(streamId);
+    if (!stream.connected) {
+      // Target connection never succeeded: reject the pending handshake.
+      this.getBridge().then((bridge) => {
+        bridge.resetProxyStream(streamId).catch(() => {});
+      });
+    } else {
+      this.getBridge().then((bridge) => {
+        bridge.closeProxyStream(streamId).catch(() => {});
+      });
+    }
+    this.emit('error', streamId);
   }
 
   on(event: string, listener: ProxyClientListener): void {

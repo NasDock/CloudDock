@@ -9,6 +9,7 @@ import type { VPNGateway } from './modules/vpn-gateway.js';
 import type { ProxyServer } from './modules/proxy-server.js';
 import { loadConfig, saveConfig, type NASConfig } from './utils/config-store.js';
 import { resolveLocalSubnets } from './utils/local-subnets.js';
+import { resolveProxyTargetHost } from './utils/proxy-target.js';
 import { logger } from './utils/logger.js';
 import type { WebRTCManager } from './webrtc/webrtc-manager.js';
 
@@ -292,7 +293,14 @@ export class NASClient extends EventEmitter {
     if (proxyModule) {
       this.proxyServer = new proxyModule.ProxyServer({
         onProxyConnect: (peerId, streamId) => {
-          // Connection opened — nothing extra needed here
+          // Target TCP connection is ready; tell the peer to complete its local
+          // handshake only after the NAS side is actually connected.
+          this.webrtcManager?.sendProxyConnected(peerId, streamId).catch(() => {});
+        },
+        onProxyError: (peerId, streamId, message) => {
+          // Target TCP connection failed; let the peer reject/reset its stream
+          // instead of leaving a half-open local connection.
+          this.webrtcManager?.sendProxyError(peerId, streamId, message).catch(() => {});
         },
         onProxyData: (peerId, streamId, data) => {
           // Data from local TCP socket → send to peer via WebRTC
@@ -304,11 +312,14 @@ export class NASClient extends EventEmitter {
         },
       });
 
+      this.webrtcManager.onPeerDisconnected = (peerId) => {
+        // DataChannel closed: every TCP stream opened for this peer is dead.
+        this.proxyServer?.closePeerStreams(peerId);
+      };
       this.webrtcManager.onProxyConnectReceived = (peerId, msg) => {
         // NAS 虚拟 IP (100.64.0.1) 指向 NAS 本机服务（web UI 等），重定向到 localhost。
         // proxy 模式下 NAS 不创建 TUN 接口，直接连本机回环即可。
-        const NAS_VIRTUAL_IP = '100.64.0.1';
-        const targetHost = msg.host === NAS_VIRTUAL_IP ? '127.0.0.1' : msg.host;
+        const targetHost = resolveProxyTargetHost(msg.host);
         logger.info('Proxy connect received', {
           peerId,
           streamId: msg.streamId,
@@ -573,6 +584,8 @@ export class NASClient extends EventEmitter {
     this.vpnGateway = undefined;
     this.webrtcManager?.close();
     this.webrtcManager = undefined;
+    this.proxyServer?.closeAll();
+    this.proxyServer = undefined;
   }
 
   getStatus(): ClientStatus {
