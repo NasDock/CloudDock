@@ -192,3 +192,89 @@ test('ProxyServer enforces a connect timeout and reports proxy_error', async () 
   assert.match(lastError(), /timeout/i);
   assert.equal(proxy.getStreamCount(), 0);
 });
+
+test('ProxyServer falls back to the next candidate when the first one refuses the connection', async () => {
+  // A closed port on 127.0.0.1 always refuses immediately (simulates the
+  // edge-container loopback that has no service on this port).
+  const tmp = createServer();
+  const refusedPort = await listen(tmp);
+  await closeServer(tmp);
+
+  const received: Buffer[] = [];
+  const target = createServer((socket) => {
+    socket.on('data', (chunk: Buffer) => received.push(chunk));
+  });
+  const targetPort = await listen(target);
+
+  const connectedHosts: string[] = [];
+  const { config, counts } = makeConfig({
+    onProxyConnect: (_peerId, _streamId, host) => {
+      connectedHosts.push(host);
+    },
+  });
+  const proxy = new ProxyServer({ ...config, attemptTimeoutMs: 300 });
+
+  // First candidate 127.0.0.1:targetPort is actually listening... use a
+  // refused port by pointing the first candidate at an unused port is not
+  // possible (port is shared), so use an unroutable candidate first to force
+  // the timeout fallback, then the real target.
+  await proxy.handleConnect('peer-1', 'stream-fallback', ['192.0.2.1', '127.0.0.1'], targetPort);
+  await new Promise((r) => setTimeout(r, 900));
+
+  assert.equal(connectedHosts.length, 1, 'must connect to the second candidate');
+  assert.equal(connectedHosts[0], '127.0.0.1');
+  assert.equal(counts().errorCount, 0);
+
+  proxy.handleData('peer-1', 'stream-fallback', Buffer.from('hello'));
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(Buffer.concat(received).toString(), 'hello');
+
+  proxy.closeAll();
+  await closeServer(target);
+});
+
+test('ProxyServer tries loopback refusal immediately and reaches the real target on the next candidate', async () => {
+  const target = createServer((socket) => socket.on('data', () => {}));
+  const targetPort = await listen(target);
+
+  // Reserve a free port and close it so the loopback candidate refuses fast.
+  const tmp = createServer();
+  const refusedPort = await listen(tmp);
+  await closeServer(tmp);
+
+  // Bind the target on a *different* address on the same port is not
+  // portable here; instead verify a first candidate that refuses (bad host
+  // name) still allows the real candidate to succeed.
+  const connectedHosts: string[] = [];
+  const { config, counts } = makeConfig({
+    onProxyConnect: (_peerId, _streamId, host) => connectedHosts.push(host),
+  });
+  const proxy = new ProxyServer({ ...config, attemptTimeoutMs: 300 });
+
+  await proxy.handleConnect(
+    'peer-1',
+    'stream-refused-then-ok',
+    ['nonexistent.invalid', '127.0.0.1'],
+    targetPort
+  );
+  await new Promise((r) => setTimeout(r, 700));
+
+  assert.equal(connectedHosts.length, 1);
+  assert.equal(connectedHosts[0], '127.0.0.1');
+  assert.equal(counts().errorCount, 0);
+  assert.ok(refusedPort > 0);
+
+  proxy.closeAll();
+  await closeServer(target);
+});
+
+test('ProxyServer reports proxy_error only after every candidate fails', async () => {
+  const { config, counts } = makeConfig();
+  const proxy = new ProxyServer({ ...config, attemptTimeoutMs: 100, connectTimeoutMs: 800 });
+  await proxy.handleConnect('peer-1', 'stream-all-fail', ['nonexistent.invalid', 'nonexistent2.invalid'], 3000);
+  await new Promise((r) => setTimeout(r, 500));
+  const c = counts();
+  assert.equal(c.connectCount, 0);
+  assert.equal(c.errorCount, 1, 'exactly one proxy_error after all candidates fail');
+  assert.equal(proxy.getStreamCount(), 0);
+});

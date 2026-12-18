@@ -12,6 +12,8 @@ export interface ProxyServerConfig {
   onProxyClose: (peerId: string, streamId: string) => void;
   // Timeout for establishing the local TCP connection (default 10s).
   connectTimeoutMs?: number;
+  // Per-candidate timeout when multiple candidate hosts are provided (default 3s).
+  attemptTimeoutMs?: number;
   // Maximum bytes buffered before the local TCP connection is established.
   maxPendingBytes?: number;
 }
@@ -19,9 +21,12 @@ export interface ProxyServerConfig {
 interface ProxyStream {
   streamId: string;
   peerId: string;
-  socket: Socket;
+  socket: Socket | null;
+  candidates: string[];
+  connectedHost?: string;
   connected: boolean;
   connectTimer?: ReturnType<typeof setTimeout>;
+  attemptTimer?: ReturnType<typeof setTimeout>;
   pendingData: Buffer[];
   pendingBytes: number;
   notifiedConnect: boolean;
@@ -30,6 +35,7 @@ interface ProxyStream {
 }
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 10000;
+const DEFAULT_ATTEMPT_TIMEOUT_MS = 3000;
 const DEFAULT_MAX_PENDING_BYTES = 1024 * 1024;
 
 /**
@@ -50,10 +56,12 @@ const DEFAULT_MAX_PENDING_BYTES = 1024 * 1024;
 export class ProxyServer {
   private streams = new Map<string, ProxyStream>();
   private readonly connectTimeoutMs: number;
+  private readonly attemptTimeoutMs: number;
   private readonly maxPendingBytes: number;
 
   constructor(private config: ProxyServerConfig) {
     this.connectTimeoutMs = config.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+    this.attemptTimeoutMs = config.attemptTimeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS;
     this.maxPendingBytes = config.maxPendingBytes ?? DEFAULT_MAX_PENDING_BYTES;
   }
 
@@ -61,8 +69,17 @@ export class ProxyServer {
    * Handle proxy_connect from a peer.
    * Opens a TCP connection to the target host:port and registers the stream
    * immediately so data arriving during the handshake is not lost.
+   *
+   * `hostOrTargets` may be a single host or an ordered list of candidate hosts
+   * (e.g. the NAS virtual IP expansion: 127.0.0.1 → NAS host → docker gateway).
+   * Candidates are tried sequentially until one connects.
    */
-  async handleConnect(peerId: string, streamId: string, host: string, port: number): Promise<void> {
+  async handleConnect(
+    peerId: string,
+    streamId: string,
+    hostOrTargets: string | string[],
+    port: number
+  ): Promise<void> {
     const existing = this.streams.get(streamId);
     if (existing) {
       logger.warn('Proxy stream already exists', { streamId, peerId });
@@ -70,22 +87,26 @@ export class ProxyServer {
     }
 
     if (!Number.isInteger(port) || port <= 0 || port > 65535) {
-      logger.warn('Proxy connect rejected: invalid port', { streamId, host, port });
+      logger.warn('Proxy connect rejected: invalid port', { streamId, host: hostOrTargets, port });
       this.config.onProxyError(peerId, streamId, `Invalid target port: ${port}`);
       return;
     }
 
-    if (!host) {
+    const candidates = (Array.isArray(hostOrTargets) ? hostOrTargets : [hostOrTargets])
+      .map((value) => (typeof value === 'string' ? value.trim() : ''))
+      .filter((value) => value.length > 0);
+
+    if (candidates.length === 0) {
       logger.warn('Proxy connect rejected: missing host', { streamId, port });
       this.config.onProxyError(peerId, streamId, 'Missing target host');
       return;
     }
 
-    const socket = new Socket();
     const stream: ProxyStream = {
       streamId,
       peerId,
-      socket,
+      socket: null,
+      candidates,
       connected: false,
       pendingData: [],
       pendingBytes: 0,
@@ -100,15 +121,40 @@ export class ProxyServer {
 
     stream.connectTimer = setTimeout(() => {
       if (!stream.connected) {
-        logger.warn('Proxy TCP connect timeout', { streamId, host, port });
+        logger.warn('Proxy TCP connect timeout', { streamId, candidates, port });
         this.failStream(stream, `TCP connect timeout after ${this.connectTimeoutMs}ms`);
       }
     }, this.connectTimeoutMs);
 
-    socket.on('connect', () => {
+    this.tryNextCandidate(stream, port, 0);
+  }
+
+  private tryNextCandidate(stream: ProxyStream, port: number, index: number): void {
+    const streamId = stream.streamId;
+
+    // Stream was closed while connecting.
+    if (this.streams.get(streamId) !== stream || stream.connected || stream.notifiedError) {
+      return;
+    }
+
+    if (index >= stream.candidates.length) {
       this.clearConnectTimer(stream);
+      logger.warn('Proxy TCP all candidates failed', { streamId, candidates: stream.candidates, port });
+      this.failStream(stream, `TCP connect failed for ${stream.candidates.length} candidate(s)`);
+      return;
+    }
+
+    const host = stream.candidates[index]!;
+    const socket = new Socket();
+    stream.socket = socket;
+
+    let settled = false;
+
+    const settle = (ok: boolean, errorMessage?: string) => {
+      if (settled) return;
+      settled = true;
+      this.clearAttemptTimer(stream);
       if (this.streams.get(streamId) !== stream) {
-        // Stream was closed while connecting.
         try {
           socket.destroy();
         } catch {
@@ -116,51 +162,91 @@ export class ProxyServer {
         }
         return;
       }
-      stream.connected = true;
-      logger.info('Proxy TCP connected', { streamId, host, port });
-      stream.notifiedConnect = true;
-      this.config.onProxyConnect(peerId, streamId, host, port);
-      this.flushPendingData(stream);
+      if (ok) {
+        this.clearConnectTimer(stream);
+        stream.connected = true;
+        stream.connectedHost = host;
+        logger.info('Proxy TCP connected', { streamId, host, port, candidateIndex: index });
+        stream.notifiedConnect = true;
+        this.config.onProxyConnect(stream.peerId, streamId, host, port);
+        this.flushPendingData(stream);
+        return;
+      }
+
+      logger.warn('Proxy TCP candidate failed', {
+        streamId,
+        host,
+        port,
+        candidateIndex: index,
+        of: stream.candidates.length,
+        error: errorMessage,
+      });
+      try {
+        socket.destroy();
+      } catch {
+        // ignore
+      }
+      if (stream.socket === socket) stream.socket = null;
+      // Try the next candidate (e.g. loopback refused → NAS host → gateway).
+      this.tryNextCandidate(stream, port, index + 1);
+    };
+
+    // Per-candidate timeout: a dead candidate must not block the whole list.
+    stream.attemptTimer = setTimeout(() => {
+      settle(false, `attempt timeout after ${this.attemptTimeoutMs}ms`);
+    }, this.attemptTimeoutMs);
+
+    socket.on('connect', () => {
+      if (stream.socket !== socket) return;
+      settle(true);
     });
 
     socket.on('data', (data: Buffer) => {
-      if (this.streams.get(streamId) !== stream) return;
-      this.config.onProxyData(peerId, streamId, data);
+      if (stream.socket !== socket) return;
+      if (this.streams.get(streamId) !== stream || !stream.connected) return;
+      this.config.onProxyData(stream.peerId, streamId, data);
     });
 
     socket.on('close', () => {
+      // A stale socket from an earlier candidate must never affect the stream.
+      if (stream.socket !== socket) return;
+      if (!stream.connected) {
+        // A close before connect is reported via 'error' in most cases, but
+        // some platforms just close; treat it as a failed candidate.
+        settle(false, 'closed before connect');
+        return;
+      }
       this.clearConnectTimer(stream);
       logger.debug('Proxy TCP closed', { streamId });
       if (this.streams.get(streamId) === stream) {
         this.streams.delete(streamId);
       }
-      if (stream.connected && !stream.notifiedClose && !stream.notifiedError) {
+      if (!stream.notifiedClose && !stream.notifiedError) {
         stream.notifiedClose = true;
-        this.config.onProxyClose(peerId, streamId);
+        this.config.onProxyClose(stream.peerId, streamId);
       }
     });
 
     socket.on('error', (err) => {
-      this.clearConnectTimer(stream);
-      logger.warn('Proxy TCP error', { streamId, error: err.message });
+      if (stream.socket !== socket) return;
       if (!stream.connected) {
-        this.failStream(stream, err?.message || 'TCP connection failed');
-      } else {
-        // A connected socket error is followed by 'close', which notifies the peer.
-        this.removeStream(stream);
-        try {
-          socket.destroy();
-        } catch {
-          // ignore
-        }
+        settle(false, err?.message || 'TCP connection failed');
+        return;
+      }
+      // A connected socket error is followed by 'close', which notifies the peer.
+      logger.warn('Proxy TCP error', { streamId, error: err.message });
+      this.removeStream(stream);
+      try {
+        socket.destroy();
+      } catch {
+        // ignore
       }
     });
 
     try {
       socket.connect({ port, host });
     } catch (err: any) {
-      this.clearConnectTimer(stream);
-      this.failStream(stream, err?.message || 'TCP connect initiation failed');
+      settle(false, err?.message || 'TCP connect initiation failed');
     }
   }
 
@@ -208,6 +294,7 @@ export class ProxyServer {
     const stream = this.streams.get(streamId);
     if (!stream) return;
     this.clearConnectTimer(stream);
+    this.clearAttemptTimer(stream);
     this.streams.delete(streamId);
     stream.pendingData = [];
     stream.pendingBytes = 0;
@@ -220,7 +307,7 @@ export class ProxyServer {
     }
 
     try {
-      stream.socket.destroy();
+      stream.socket?.destroy();
     } catch {
       // ignore
     }
@@ -234,12 +321,13 @@ export class ProxyServer {
     for (const [streamId, stream] of this.streams) {
       if (stream.peerId !== peerId) continue;
       this.clearConnectTimer(stream);
+      this.clearAttemptTimer(stream);
       this.streams.delete(streamId);
       stream.notifiedClose = true;
       stream.pendingData = [];
       stream.pendingBytes = 0;
       try {
-        stream.socket.destroy();
+        stream.socket?.destroy();
       } catch {
         // ignore
       }
@@ -252,11 +340,12 @@ export class ProxyServer {
   closeAll(): void {
     for (const stream of this.streams.values()) {
       this.clearConnectTimer(stream);
+      this.clearAttemptTimer(stream);
       stream.notifiedClose = true;
       stream.pendingData = [];
       stream.pendingBytes = 0;
       try {
-        stream.socket.destroy();
+        stream.socket?.destroy();
       } catch {
         // ignore
       }
@@ -269,8 +358,10 @@ export class ProxyServer {
   }
 
   private writeToSocket(stream: ProxyStream, data: Buffer): void {
+    const socket = stream.socket;
+    if (!socket) return;
     try {
-      stream.socket.write(data, (err) => {
+      socket.write(data, (err) => {
         if (err) {
           logger.warn('Proxy TCP write failed', { streamId: stream.streamId, error: err.message });
           this.closeStream(stream.streamId, true);
@@ -297,13 +388,14 @@ export class ProxyServer {
     if (stream.notifiedError || stream.notifiedClose) return;
     stream.notifiedError = true;
     this.clearConnectTimer(stream);
+    this.clearAttemptTimer(stream);
     if (this.streams.get(stream.streamId) === stream) {
       this.streams.delete(stream.streamId);
     }
     stream.pendingData = [];
     stream.pendingBytes = 0;
     try {
-      stream.socket.destroy();
+      stream.socket?.destroy();
     } catch {
       // ignore
     }
@@ -322,6 +414,13 @@ export class ProxyServer {
     if (stream.connectTimer) {
       clearTimeout(stream.connectTimer);
       stream.connectTimer = undefined;
+    }
+  }
+
+  private clearAttemptTimer(stream: ProxyStream): void {
+    if (stream.attemptTimer) {
+      clearTimeout(stream.attemptTimer);
+      stream.attemptTimer = undefined;
     }
   }
 }

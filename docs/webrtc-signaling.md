@@ -126,7 +126,23 @@ Control messages are JSON text frames; data frames are binary.
 { "type": "proxy_connect", "streamId": "stream_xxx", "host": "100.64.0.1", "port": 3000 }
 ```
 
-`host === "100.64.0.1"` (NAS virtual IP) is resolved to `127.0.0.1` on the NAS.
+`host === "100.64.0.1"` (NAS virtual IP) is expanded to an ordered candidate
+list on the NAS, tried sequentially until one TCP connect succeeds:
+
+1. `127.0.0.1` — services inside the edge container itself (Web UI `:3000`,
+   local API `:5700`), or the NAS host when running with host networking.
+2. `CLOUD_DOCK_NAS_HOST` / `NAS_HOST` (comma-separated) — explicit override,
+   e.g. the NAS LAN IP when a service only listens on the LAN interface.
+3. In a Docker **bridge-network** container: the default gateway (the NAS host
+   on Linux) and `host.docker.internal` (Docker Desktop / compose with
+   `extra_hosts: ["host.docker.internal:host-gateway"]`).
+
+Background: in bridge-network containers `127.0.0.1` points at the container
+itself, so mapping the virtual IP to loopback alone only reaches services baked
+into the edge image; host services require the gateway or the NAS LAN IP.
+On bare metal / `network_mode: host` the default gateway is the router and is
+never used as a candidate.
+
 All other hosts (LAN IPs, hostnames) are used unchanged.
 
 ### proxy_connected (NAS -> mobile)

@@ -52,6 +52,15 @@ services:
       - /dev/net/tun:/dev/net/tun
     sysctls:
       - net.ipv4.ip_forward=1
+    # 让容器内的 host.docker.internal 指向宿主机（NAS）；bridge 网络下
+    # 虚拟 IP 100.64.0.1 会依次尝试 127.0.0.1 → Docker 网关 → 本别名。
+    extra_hosts:
+      - 'host.docker.internal:host-gateway'
+    environment:
+      # 可选：NAS 主机在局域网中的地址（服务只监听 LAN 网卡时填写），
+      # 留空时自动使用 Docker 网关 / host.docker.internal。
+      # - CLOUD_DOCK_NAS_HOST=192.168.1.50
+      TZ: Asia/Shanghai
     volumes:
       - edge_data:/app/.config
     # 如果 cap_add 在绿联 NAS 上不生效，取消下面这行的注释

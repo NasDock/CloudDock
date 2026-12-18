@@ -63,11 +63,16 @@ services:
     ports:
       - '3000:3000'  # Web UI
       - '5700:5700'  # Local API
+    extra_hosts:
+      # bridge 网络下，虚拟 IP 会经宿主机网关访问 NAS 上的其他服务
+      - 'host.docker.internal:host-gateway'
     environment:
       # 根据情况修改成自己的域名
       - WEB_API_URL=https://cloud.audiodock.cn/api
       - WEB_WS_URL=wss://cloud.audiodock.cn/ws/device
       - WEB_PUBLIC_BASE_URL=https://cloud.audiodock.cn
+      # 可选：服务只监听局域网网卡时，填写 NAS 的局域网 IP
+      # - CLOUD_DOCK_NAS_HOST=192.168.1.50
     restart: unless-stopped
 ```
 

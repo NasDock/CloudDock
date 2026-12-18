@@ -9,7 +9,7 @@ import type { VPNGateway } from './modules/vpn-gateway.js';
 import type { ProxyServer } from './modules/proxy-server.js';
 import { loadConfig, saveConfig, type NASConfig } from './utils/config-store.js';
 import { resolveLocalSubnets } from './utils/local-subnets.js';
-import { resolveProxyTargetHost } from './utils/proxy-target.js';
+import { resolveProxyTargets } from './utils/proxy-target.js';
 import { logger } from './utils/logger.js';
 import type { WebRTCManager } from './webrtc/webrtc-manager.js';
 
@@ -317,17 +317,18 @@ export class NASClient extends EventEmitter {
         this.proxyServer?.closePeerStreams(peerId);
       };
       this.webrtcManager.onProxyConnectReceived = (peerId, msg) => {
-        // NAS 虚拟 IP (100.64.0.1) 指向 NAS 本机服务（web UI 等），重定向到 localhost。
-        // proxy 模式下 NAS 不创建 TUN 接口，直接连本机回环即可。
-        const targetHost = resolveProxyTargetHost(msg.host);
+        // NAS 虚拟 IP (100.64.0.1) 展开为候选地址依次尝试：容器内 127.0.0.1（web UI 3000 等）
+        // → CLOUD_DOCK_NAS_HOST（显式指定的 NAS 主机地址）→ Docker 网关 / host.docker.internal
+        // （edge 以 bridge 网络运行时，宿主机上的其他服务只能经网关访问，127.0.0.1 只是容器自身）。
+        const targetHosts = resolveProxyTargets(msg.host);
         logger.info('Proxy connect received', {
           peerId,
           streamId: msg.streamId,
           host: msg.host,
-          targetHost,
+          targetHosts,
           port: msg.port,
         });
-        this.proxyServer?.handleConnect(peerId, msg.streamId, targetHost, msg.port);
+        this.proxyServer?.handleConnect(peerId, msg.streamId, targetHosts, msg.port);
       };
       this.webrtcManager.onProxyDataReceived = (peerId, msg) => {
         this.proxyServer?.handleData(peerId, msg.streamId, msg.data);
